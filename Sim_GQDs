@@ -1,0 +1,438 @@
+"""
+Graphene Quantum Dot (GQD) on Cl/Cu(111) — ellipse/circle + window
+
+What’s new (preserving original style):
+- Wavefunctions are now shown in ONE overlapped map (single kwant.plot), using Gaussian energy
+  weights around the chosen bias (tip_sigma_eV). Style kept: blue markers w/ alpha, size ∝ |ψ|².
+- Robust eigenvalue histogram (inclusive bins + rug).
+- Multi-sigma shift-invert sweep to avoid “missing” eigenvalues in large systems.
+
+Deps: kwant, numpy, scipy, matplotlib
+"""
+
+import kwant
+import numpy as np
+import scipy.linalg as la
+from scipy.sparse.linalg import eigsh
+import matplotlib.pyplot as plt
+from math import sqrt, cos, sin, radians
+from dataclasses import dataclass
+
+# ============================= Parameters & helpers =============================
+
+@dataclass
+class SubstrateParams:
+    delta_mu: float = 0.0   # eV; Δμ > 0 pulls spectrum down (n-type)
+    image_coeff: float = 0.0  # eV·Å; image potential ~ -coeff/d
+    d_min: float = 2.5        # Å; effective distance to image plane
+    V_edge: float = 0.0       # eV; on-site shift at edge atoms
+    mu: float = 0.0           # eV; reservoir chemical potential
+    kT: float = 0.001         # eV; thermal broadening (~0.001 eV ~ 12 K)
+
+# ============================= Lattice (graphene) =============================
+
+sin_30, cos_30 = (0.5, sqrt(3)/2)
+a_0 = 1.4142
+a_1 = sqrt(3) * a_0
+a_2 = sqrt(3) * a_0
+
+lat = kwant.lattice.general(
+    [(a_1*sqrt(3)/2, a_1*1/2), (a_2*sqrt(3)/2, a_2*-1/2)],
+    [(a_0, 0.0), (2*a_0, 0.0)],
+    norbs=1
+)
+a, b = lat.sublattices
+t1 = -2.7  # eV, nearest-neighbor
+
+# ============================= Geometry & tagging =============================
+
+def _edge_mask_from_builder(sys: kwant.Builder):
+    sites = list(sys.sites())
+    idx_map = {s: i for i, s in enumerate(sites)}
+    deg = np.zeros(len(sites), dtype=np.int32)
+    for (s1, s2), _ in sys.hopping_value_pairs():
+        deg[idx_map[s1]] += 1
+        deg[idx_map[s2]] += 1
+    edge_mask = (deg < 3)
+    pos = np.array([s.pos for s in sites], dtype=float)
+    return pos, edge_mask
+
+def make_circular_gqd(radius_nm: float):
+    R = float(radius_nm) * 10.0  # nm -> Å
+    def in_circle(pos):
+        x, y = pos
+        return (x*x + y*y) <= (R*R)
+    sys = kwant.Builder()
+    sys[lat.shape(in_circle, (0.0, 0.0))] = 0.0
+    sys[lat.neighbors()] = t1
+    if hasattr(sys, "eradicate_dangling"): sys.eradicate_dangling()
+    elif hasattr(sys, "erase_dangling"):   sys.erase_dangling()
+    pos, edge_mask = _edge_mask_from_builder(sys)
+    return sys, pos, edge_mask
+
+def make_elliptic_gqd(ax_nm: float, ay_nm: float, rotation_deg: float = 0.0):
+    Ax = float(ax_nm) * 10.0
+    Ay = float(ay_nm) * 10.0
+    c, s = cos(radians(rotation_deg)), sin(radians(rotation_deg))
+    def in_ellipse(pos):
+        x, y = pos
+        xr = c*x + s*y
+        yr = -s*x + c*y
+        return (xr/Ax)**2 + (yr/Ay)**2 <= 1.0
+    sys = kwant.Builder()
+    sys[lat.shape(in_ellipse, (0.0, 0.0))] = 0.0
+    sys[lat.neighbors()] = t1
+    if hasattr(sys, "eradicate_dangling"): sys.eradicate_dangling()
+    elif hasattr(sys, "erase_dangling"):   sys.erase_dangling()
+    pos, edge_mask = _edge_mask_from_builder(sys)
+    return sys, pos, edge_mask
+
+# ============================= Substrate potentials =============================
+
+def compute_image_potential(pos: np.ndarray, coeff_eVA: float, d_minA: float) -> np.ndarray:
+    if coeff_eVA == 0.0:
+        return np.zeros(len(pos), dtype=float)
+    d = max(float(d_minA), 1e-6)
+    return np.full(len(pos), -coeff_eVA / d, dtype=float)
+
+def onsite_with_substrate(sys: kwant.Builder, pos: np.ndarray, edge_mask: np.ndarray, params: SubstrateParams):
+    V_img = compute_image_potential(pos, params.image_coeff, params.d_min)
+    V_edge = np.where(edge_mask, params.V_edge, 0.0).astype(float)
+    onsite_vals = (-float(params.delta_mu) + V_img + V_edge).astype(float)
+    for site, v in zip(sys.sites(), onsite_vals):
+        sys[site] = float(v)
+    return onsite_vals
+
+# ============================= Diagonalization & analysis =============================
+
+def _fsys_sparse_hamiltonian(fsys):
+    H = fsys.hamiltonian_submatrix(sparse=True).tocsr()
+    # Hermitize & cast to real if numerically real
+    if np.iscomplexobj(H.data) and np.max(np.abs(H.data.imag)) < 1e-12:
+        H.data = H.data.real
+    H = 0.5*(H + H.T)
+    return H.astype(float, copy=False)
+
+def eigs_in_window(fsys, ewin=(-0.8, 1.5), k_initial=96, k_max=1600, passes=4):
+    """Multi-center shift-invert sweep to capture all eigenpairs in the window."""
+    Emin, Emax = map(float, ewin)
+    mid = 0.5*(Emin + Emax)
+    if passes <= 1:
+        sigmas = np.array([mid], dtype=float)
+    else:
+        sigmas = np.linspace(Emin*0.8 + Emax*0.2, Emax*0.8 + Emin*0.2, passes, dtype=float)
+
+    H = _fsys_sparse_hamiltonian(fsys)
+    N = H.shape[0]
+    all_E, all_V = [], []
+    k = min(max(32, k_initial), max(2, N-2))
+
+    for s in sigmas:
+        k_try = min(k, N-2)
+        try:
+            w, v = eigsh(H, k=k_try, sigma=float(s), which='LM', tol=1e-9, maxiter=20000)
+        except Exception:
+            w, v = eigsh(H, k=min(64, max(2, N-2)), which='SM', tol=1e-9, maxiter=20000)
+        mask = (w >= Emin - 1e-10) & (w <= Emax + 1e-10)
+        if np.any(mask):
+            all_E.append(w[mask]); all_V.append(v[:, mask])
+        if np.count_nonzero(mask) < 0.4*k_try and k < k_max:
+            k = min(int(1.6*k), k_max)
+
+    if not all_E:
+        return np.array([], dtype=float), np.empty((H.shape[0], 0), dtype=float)
+
+    E = np.concatenate(all_E).astype(float, copy=False)
+    V = np.concatenate(all_V, axis=1).astype(float, copy=False)
+
+    # Sort & deduplicate
+    idx = np.argsort(E)
+    E = E[idx]; V = V[:, idx]
+    keep = [0]
+    for i in range(1, len(E)):
+        if abs(E[i] - E[keep[-1]]) > 1e-7:
+            keep.append(i)
+    return E[keep], V[:, keep]
+
+def diagonalize_window(sys: kwant.Builder, ewin=(-0.8, 1.5)):
+    fsys = sys.finalized()
+    E, V = eigs_in_window(fsys, ewin=ewin)
+    return fsys, E, V
+
+def fermi(E, mu, kT):
+    E = np.asarray(E, dtype=float)
+    mu = float(mu); kT = max(float(kT), 1e-12)
+    x = (E - mu) / kT
+    out = np.zeros_like(x, dtype=float)
+    m = np.abs(x) < 30
+    out[m] = 1.0 / (1.0 + np.exp(x[m]))
+    out[x <= -30] = 1.0
+    out[x >= 30]  = 0.0
+    return out
+
+def estimate_cnp_from_spectrum(evals):
+    if len(evals) == 0:
+        return 0.0
+    return float(np.median(evals))
+
+def edge_weight(evec, edge_mask):
+    w = np.abs(np.asarray(evec, dtype=float))**2
+    w /= (w.sum() + 1e-18)
+    return float(w[edge_mask].sum())
+
+# ============================= KPM (DOS & LDOS) =============================
+
+def kpm_dos(fsys, energy_resolution=0.025):
+    spec = kwant.kpm.SpectralDensity(fsys)
+    spec.add_moments(energy_resolution=float(energy_resolution))
+    E = np.asarray(spec.energies, dtype=float)
+    D = np.asarray(spec.densities, dtype=float)
+    return E, D
+
+def kpm_ldos(fsys, energies_eV, energy_resolution=0.02, sites=None):
+    energies_eV = np.asarray(energies_eV, dtype=float)
+    if sites is not None:
+        sites = np.asarray(sites, dtype=int)
+    op = kwant.operator.Density(fsys, sum=False, where=sites)
+    spec = kwant.kpm.SpectralDensity(fsys, operator=op)
+    spec.add_moments(energy_resolution=float(energy_resolution))
+    ldos = spec(energies_eV)
+    ldos = np.asarray(ldos)
+    if np.iscomplexobj(ldos) and np.max(np.abs(np.imag(ldos))) <= 1e-12:
+        ldos = np.real(ldos)
+    return ldos.astype(float, copy=False)
+
+# ============================= Visualization (keep original style) =============================
+
+def plot_system(sys: kwant.Builder):
+    def fam_color(site): return 'black' if site.family == a else 'white'
+    kwant.plot(sys, site_lw=0.10, site_color=fam_color, hop_lw=0.08, fig_size=(6.5, 6.5))
+
+def plot_eigen_hist(evals: np.ndarray, bins: int = 180, ewin = (-0.8, 1.5)):
+    E = np.asarray(evals, dtype=float)
+    Emin, Emax = map(float, ewin)
+    edges = np.linspace(Emin, Emax, bins+1, dtype=float)  # inclusive right edge
+    plt.figure(figsize=(9.6, 3.6))
+    plt.hist(E, bins=edges, histtype='step', linewidth=1.5)
+    y0, y1 = plt.ylim()
+    y_rug = 0.02*(y1 - y0)
+    plt.vlines(E, y0, y0 + y_rug, linewidth=0.6, alpha=0.6)
+    plt.xlim(Emin, Emax)
+    plt.xlabel('Energy (eV)'); plt.ylabel('Count')
+    plt.title('Eigenvalue Histogram (with rug markers)')
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout(); plt.show()
+
+def plot_dos(E, D, title="KPM DOS", ewin=(-0.8, 1.5)):
+    E = np.asarray(E, dtype=float); D = np.asarray(D, dtype=float)
+    mask = (E >= ewin[0]) & (E <= ewin[1])
+    Eplot = E[mask]; Dplot = D[mask]
+    plt.figure(figsize=(10, 3.6))
+    plt.plot(Eplot, Dplot, lw=1.5)
+    plt.grid(True, alpha=0.4)
+    plt.xlabel("Energy (eV)"); plt.ylabel("DOS (arb.)"); plt.title(title)
+    plt.xlim(*ewin)
+    plt.tight_layout(); plt.show()
+
+def plot_ldos_maps(fsys, ldos_En_sites, energies_eV, xy=None):
+    ldos_En_sites = np.asarray(ldos_En_sites, dtype=float)
+    energies_eV = np.asarray(energies_eV, dtype=float)
+    nE = ldos_En_sites.shape[0]
+    ncols = min(3, nE); nrows = int(np.ceil(nE / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.6*ncols, 3.6*nrows), constrained_layout=True)
+    axes = np.atleast_1d(axes).ravel()
+    if xy is None:
+        xy = np.array([fsys.pos(j) for j in range(fsys.graph.num_nodes)], dtype=float)
+    last_sc = None
+    for i in range(nE):
+        ax = axes[i]
+        z = ldos_En_sites[i]
+        z = z / (z.max() + 1e-18)
+        last_sc = ax.scatter(xy[:,0], xy[:,1], s=18, c=z, cmap="viridis", vmin=0, vmax=1)
+        ax.set_aspect('equal'); ax.set_title(f"E={energies_eV[i]:+.3f} eV")
+        ax.set_xlabel("x [Å]"); ax.set_ylabel("y [Å]")
+    for j in range(nE, len(axes)):
+        axes[j].axis('off')
+    if last_sc is not None:
+        fig.colorbar(last_sc, ax=axes[:nE].tolist(), label="LDOS (norm.)")
+    plt.show()
+
+# =========== NEW: single-plot overlay in original style (blue, alpha, size ∝ |ψ|²) ===========
+
+def _gaussian_weights(evals, center_eV, sigma_eV, window_halfwidth_eV=None, max_states=None):
+    E = np.asarray(evals, dtype=float)
+    if window_halfwidth_eV is not None:
+        mask = (E >= center_eV - window_halfwidth_eV) & (E <= center_eV + window_halfwidth_eV)
+    else:
+        mask = np.ones_like(E, dtype=bool)
+    idx = np.where(mask)[0]
+    if idx.size == 0:
+        return idx, np.array([], dtype=float)
+    w = np.exp(-0.5*((E[idx] - center_eV)/max(sigma_eV, 1e-12))**2)
+    if (max_states is not None) and (idx.size > max_states):
+        order = np.argsort(w)[::-1]
+        idx = idx[order[:max_states]]
+        w = w[order[:max_states]]
+    s = w.sum()
+    if s > 0: w = w / s
+    return idx, w
+
+def plot_wavefunctions_overlay_kwant(
+    fsys,
+    evecs,
+    evals,
+    bias_eV,
+    tip_sigma_eV=0.06,
+    window_halfwidth_eV=0.30,
+    max_states=60,
+    size_scale=5.5,
+    alpha=0.35
+):
+    """
+    Build Σ_k w_k |ψ_k|² and plot ONCE with kwant.plot to preserve original style.
+    site_color is blue RGBA with alpha; site_size ∝ combined |ψ|².
+    """
+    idx, w = _gaussian_weights(evals, bias_eV, tip_sigma_eV,
+                               window_halfwidth_eV=window_halfwidth_eV,
+                               max_states=max_states)
+    if idx.size == 0:
+        print("[overlay] No eigenstates within the energy window.")
+        return
+
+    # Combine amplitudes as weighted sum of densities
+    psi2_sum = None
+    for i, wi in zip(idx, w):
+        vec = np.asarray(evecs[:, i])
+        # handle possible tiny complex parts safely
+        if np.iscomplexobj(vec) and np.max(np.abs(vec.imag)) < 1e-12:
+            vec = vec.real
+        psi2 = np.abs(vec)**2
+        psi2_sum = (wi * psi2) if (psi2_sum is None) else (psi2_sum + wi * psi2)
+
+    psi2_sum = psi2_sum / (psi2_sum.max() + 1e-18)
+    site_sizes = (size_scale * psi2_sum).astype(float).tolist()
+    blue_rgba = (0, 0, 1, alpha)
+
+    # Single kwant.plot call — looks like multiple states overlapped
+    kwant.plot(
+        fsys,
+        site_size=site_sizes,
+        site_color=blue_rgba,
+        hop_lw=0.07,
+        fig_size=(6.5, 6.5),
+        dpi=130
+    )
+
+# ============================= Main demo =============================
+
+def run_demo(
+    geometry: str = "circle",
+    radius_nm: float = 6.0,
+    ax_nm: float = 8.0, ay_nm: float = 5.0,
+    rotation_deg: float = 0.0,
+    subs: SubstrateParams = SubstrateParams(delta_mu=0.15, image_coeff=1.0, d_min=3.0, V_edge=0.05, mu=0.0, kT=0.001),
+    kpm_enabled: bool = True,
+    kpm_dE_eV: float = 0.02,
+    ldos_map_E: list | None = None,
+    energy_window: tuple = (-0.8, 1.5),
+    # Reference single-state view (optional)
+    states_center_eV: float | None = None,
+    states_halfwidth_eV: float = 0.12,
+    states_max: int = 6,
+    # Overlay controls
+    stm_bias_eV: float | None = None,   # if None, use CNP proxy
+    tip_sigma_eV: float = 0.06,
+    overlay_window_halfwidth_eV: float = 0.30,
+    overlay_max_states: int = 60
+):
+    # --- Build geometry
+    if geometry == "circle":
+        sys, pos, edge_mask = make_circular_gqd(radius_nm)
+    elif geometry == "ellipse":
+        sys, pos, edge_mask = make_elliptic_gqd(ax_nm, ay_nm, rotation_deg=rotation_deg)
+    else:
+        raise ValueError("geometry must be 'circle' or 'ellipse'")
+
+    onsite_vals = onsite_with_substrate(sys, pos, edge_mask, subs)
+
+    # --- System (original style)
+    plot_system(sys)
+
+    # --- Diagonalize
+    fsys, evals, evecs = diagonalize_window(sys, ewin=energy_window)
+
+    # --- Histogram (robust)
+    plot_eigen_hist(evals, ewin=energy_window)
+
+    # --- CNP proxy
+    E_cnp = estimate_cnp_from_spectrum(evals)
+    print(f"CNP proxy (eV): {E_cnp:.6f}")
+
+    # --- OPTIONAL: few individual states (kept for debugging/inspection)
+    if states_center_eV is None:
+        center = E_cnp
+    else:
+        center = float(states_center_eV)
+    lo, hi = center - float(states_halfwidth_eV), center + float(states_halfwidth_eV)
+    sel = np.where((evals >= lo) & (evals <= hi))[0]
+    if len(sel) > states_max:
+        order = np.argsort(np.abs(evals[sel] - center))
+        sel = sel[order[:states_max]]
+    for k in sel:
+        ew = edge_weight(evecs[:,k], edge_mask)
+        print(f"E={evals[k]: .4f} eV | edge weight ~ {ew: .3f}")
+
+    # --- KPM DOS / LDOS
+    if kpm_enabled:
+        E_dos, D = kpm_dos(fsys, energy_resolution=kpm_dE_eV)
+        plot_dos(E_dos, D, title=f"KPM DOS (ΔE≈{kpm_dE_eV} eV)", ewin=energy_window)
+
+        if ldos_map_E is None:
+            Emin, Emax = energy_window
+            mid = np.clip(E_cnp, Emin, Emax)
+            ldos_map_E = [np.clip(mid - 0.10, Emin, Emax), mid, np.clip(mid + 0.10, Emin, Emax)]
+        ldos_maps = kpm_ldos(fsys, np.asarray(ldos_map_E, dtype=float), energy_resolution=kpm_dE_eV)
+        xy = np.array([fsys.pos(j) for j in range(fsys.graph.num_nodes)], dtype=float)
+        plot_ldos_maps(fsys, ldos_maps, ldos_map_E, xy=xy)
+
+    # --- SINGLE-PLOT OVERLAY (original look)
+    bias = E_cnp if (stm_bias_eV is None) else float(stm_bias_eV)
+    plot_wavefunctions_overlay_kwant(
+        fsys, evecs, evals,
+        bias_eV=bias,
+        tip_sigma_eV=tip_sigma_eV,
+        window_halfwidth_eV=overlay_window_halfwidth_eV,
+        max_states=overlay_max_states,
+        size_scale=5.5,   # same visual scaling as your single-state plot
+        alpha=0.35        # same transparency as original
+    )
+
+    return {
+        "fsys": fsys,
+        "evals": evals,
+        "evecs": evecs,
+        "E_cnp": E_cnp,
+        "onsite": onsite_vals,
+        "edge_mask": edge_mask
+    }
+
+# ============================= Example run =============================
+if __name__ == "__main__":
+    params = SubstrateParams(delta_mu=-0.7, image_coeff=0.0, d_min=3.0, V_edge=0.00, mu=0.0, kT=0.0005)
+    run_demo(
+        geometry="circle",
+        radius_nm=19,
+        subs=params,
+        kpm_enabled=True,
+        kpm_dE_eV=0.02,
+        energy_window=(-0.8, 1.5),
+        # (optional) reference states
+        states_center_eV=0.7,
+        states_halfwidth_eV=0.5,
+        states_max=10,
+        # overlay at experimental bias
+        stm_bias_eV=0.7,
+        tip_sigma_eV=0.5,
+        overlay_window_halfwidth_eV=0.45,
+        overlay_max_states=80
+    )
